@@ -3,6 +3,7 @@ module telegrampv
 go 1.26.0
 
 require (
+	github.com/beevik/ntp v1.5.0
 	github.com/gotd/td v0.161.0
 	github.com/wailsapp/wails/v3 v3.1.0
 	modernc.org/sqlite v1.58.0

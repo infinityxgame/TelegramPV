@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gotd/td/clock"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -53,6 +54,7 @@ type ClientManager struct {
 	runWg               sync.WaitGroup
 	mu                  sync.RWMutex
 	readyChan           chan struct{}
+	clock               clock.Clock
 	connErr             error
 	phoneCodeHash       string
 	pendingPhone        string
@@ -134,6 +136,14 @@ func (cm *ClientManager) InitClient(apiIDStr, apiHash string) error {
 	cm.readyChan = make(chan struct{})
 	readyChan := cm.readyChan
 
+	// El reloj corregido por NTP se crea una sola vez y se reutiliza en cada
+	// reconexión, igual que en TelegramDL. La consulta NTP arranca en segundo
+	// plano mientras la ventana termina de cargar.
+	if cm.clock == nil {
+		cm.clock = newSynchronizedClock()
+	}
+	syncClock := cm.clock
+
 	opts := telegram.Options{
 		SessionStorage: &session.FileStorage{
 			Path: cm.sessionPath,
@@ -144,6 +154,7 @@ func (cm *ClientManager) InitClient(apiIDStr, apiHash string) error {
 			AppVersion:    config.AppVersion,
 			LangCode:      "es",
 		},
+		Clock: syncClock,
 	}
 
 	client := telegram.NewClient(cm.apiID, cm.apiHash, opts)
@@ -162,6 +173,17 @@ func (cm *ClientManager) InitClient(apiIDStr, apiHash string) error {
 				close(readyChan)
 			})
 		}()
+
+		// MTProto no debe generar su primer message ID antes de conocer el
+		// desfase del reloj: con una fecha/hora incorrecta el servidor rechaza
+		// la sesión y el panel acaba pidiendo iniciar sesión de nuevo.
+		if sc, ok := syncClock.(*synchronizedClock); ok && sc != nil {
+			select {
+			case <-sc.ready:
+			case <-ctx.Done():
+				return
+			}
+		}
 
 		logbus.Info(logbus.CatTelegram, i18n.T("telegram.connecting"))
 		err := client.Run(ctx, func(runCtx context.Context) error {
@@ -301,6 +323,21 @@ func (cm *ClientManager) GetAuthStatus(ctx context.Context) AuthStatus {
 	}
 
 	timeout := 5 * time.Second
+	// Si el intento NTP sigue en curso, ampliar la espera lo justo para no
+	// confundir una sincronización lenta con una sesión no autorizada.
+	cm.mu.RLock()
+	clockPending := false
+	if sc, ok := cm.clock.(*synchronizedClock); ok && sc != nil {
+		select {
+		case <-sc.ready:
+		default:
+			clockPending = true
+		}
+	}
+	cm.mu.RUnlock()
+	if clockPending {
+		timeout = 15 * time.Second
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := cm.WaitReady(waitCtx); err != nil {
