@@ -31,9 +31,51 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Prepare build targets
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.matrix.outputs.targets }}
+
+    steps:
+      - name: Select target systems
+        id: matrix
+        shell: bash
+        env:
+          TARGET_OS: ${{ inputs.target_os }}
+        run: |
+          set -euo pipefail
+
+          case "$TARGET_OS" in
+            windows)
+              TARGETS='[{"name":"Windows x64","runner":"windows-latest","platform":"windows"}]'
+              ;;
+            linux)
+              TARGETS='[{"name":"Linux x86_64","runner":"ubuntu-24.04","platform":"linux"}]'
+              ;;
+            macos)
+              TARGETS='[
+                {"name":"macOS Intel","runner":"macos-15-intel","platform":"macos-intel"},
+                {"name":"macOS Apple Silicon","runner":"macos-15","platform":"macos-arm64"}
+              ]'
+              ;;
+            *)
+              echo "Invalid operating system: $TARGET_OS"
+              exit 1
+              ;;
+          esac
+
+          echo "targets=$(echo "$TARGETS" | jq -c .)" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build ${{ inputs.target_os }}
-    runs-on: ${{ inputs.target_os == 'windows' && 'windows-latest' || inputs.target_os == 'linux' && 'ubuntu-24.04' || 'macos-15' }}
+    name: Build ${{ matrix.target.name }}
+    needs: prepare
+    runs-on: ${{ matrix.target.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
 
     steps:
       - name: Checkout selected branch
@@ -90,7 +132,7 @@ jobs:
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux dependencies
-        if: inputs.target_os == 'linux'
+        if: matrix.target.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -107,7 +149,7 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Build Windows
-        if: inputs.target_os == 'windows'
+        if: matrix.target.platform == 'windows'
         shell: pwsh
         run: |
           wails3 task build
@@ -124,7 +166,7 @@ jobs:
           Remove-Item "dist/TelegramPV.exe"
 
       - name: Build Linux
-        if: inputs.target_os == 'linux'
+        if: matrix.target.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -141,7 +183,7 @@ jobs:
           tar -czf "dist/TelegramPV-Linux-x86_64-${{ steps.version.outputs.value }}.tar.gz" -C build/bin TelegramPV
 
       - name: Build macOS
-        if: inputs.target_os == 'macos'
+        if: startsWith(matrix.target.platform, 'macos-')
         shell: bash
         run: |
           set -euo pipefail
@@ -155,13 +197,19 @@ jobs:
             exit 1
           fi
 
+          if [ "${{ matrix.target.platform }}" = "macos-intel" ]; then
+            LABEL="Intel"
+          else
+            LABEL="Apple-Silicon"
+          fi
+
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/TelegramPV-macOS-Apple-Silicon-${{ steps.version.outputs.value }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/TelegramPV-macOS-$LABEL-${{ steps.version.outputs.value }}.zip"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TelegramPV-${{ inputs.target_os }}-${{ steps.version.outputs.value }}
+          name: TelegramPV-${{ matrix.target.platform }}-${{ steps.version.outputs.value }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
