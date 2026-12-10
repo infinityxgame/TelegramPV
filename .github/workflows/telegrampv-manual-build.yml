@@ -162,8 +162,6 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $binary "dist/TelegramPV.exe"
-          Compress-Archive -Path "dist/TelegramPV.exe" -DestinationPath "dist/TelegramPV-Windows-x64-${{ steps.version.outputs.value }}.zip" -Force
-          Remove-Item "dist/TelegramPV.exe"
 
       - name: Build Linux
         if: matrix.target.platform == 'linux'
@@ -180,7 +178,8 @@ jobs:
           fi
 
           mkdir -p dist
-          tar -czf "dist/TelegramPV-Linux-x86_64-${{ steps.version.outputs.value }}.tar.gz" -C build/bin TelegramPV
+          cp "build/bin/TelegramPV" "dist/TelegramPV"
+          chmod +x "dist/TelegramPV"
 
       - name: Build macOS
         if: startsWith(matrix.target.platform, 'macos-')
@@ -197,19 +196,13 @@ jobs:
             exit 1
           fi
 
-          if [ "${{ matrix.target.platform }}" = "macos-intel" ]; then
-            LABEL="Intel"
-          else
-            LABEL="Apple-Silicon"
-          fi
-
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/TelegramPV-macOS-$LABEL-${{ steps.version.outputs.value }}.zip"
+          cp -R "$APP" "dist/TelegramPV.app"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: TelegramPV-${{ matrix.target.platform }}-${{ steps.version.outputs.value }}
-          path: dist/*
+          path: dist/
           if-no-files-found: error
           retention-days: 7
