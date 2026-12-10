@@ -1,0 +1,215 @@
+name: Manual TelegramPV Build
+
+run-name: "TelegramPV | ${{ inputs.source_branch }} | ${{ inputs.target_os }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: "Branch you wish to compile / Rama que deseas compilar"
+        required: true
+        type: string
+        default: "main"
+
+      target_os:
+        description: "Target operating system / Sistema operativo de destino"
+        required: true
+        type: choice
+        options:
+          - windows
+          - linux
+          - macos
+        default: windows
+
+      app_version:
+        description: "Custom version (Optional) / Versión personalizada (opcional)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare build targets
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.matrix.outputs.targets }}
+
+    steps:
+      - name: Select target systems
+        id: matrix
+        shell: bash
+        env:
+          TARGET_OS: ${{ inputs.target_os }}
+        run: |
+          set -euo pipefail
+
+          case "$TARGET_OS" in
+            windows)
+              TARGETS='[{"name":"Windows x64","runner":"windows-latest","platform":"windows"}]'
+              ;;
+            linux)
+              TARGETS='[{"name":"Linux x86_64","runner":"ubuntu-24.04","platform":"linux"}]'
+              ;;
+            macos)
+              TARGETS='[
+                {"name":"macOS Intel","runner":"macos-15-intel","platform":"macos-intel"},
+                {"name":"macOS Apple Silicon","runner":"macos-15","platform":"macos-arm64"}
+              ]'
+              ;;
+            *)
+              echo "Invalid operating system: $TARGET_OS"
+              exit 1
+              ;;
+          esac
+
+          echo "targets=$(echo "$TARGETS" | jq -c .)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target.name }}
+    needs: prepare
+    runs-on: ${{ matrix.target.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
+
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.source_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Resolve application version
+        id: version
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_VERSION="$(sed -nE 's/^[[:space:]]*AppVersion[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pkg/config/config.go | head -n 1)"
+
+          if [ -z "$CURRENT_VERSION" ]; then
+            echo "Could not detect AppVersion in pkg/config/config.go"
+            exit 1
+          fi
+
+          if [ -n "${REQUESTED_VERSION//[[:space:]]/}" ]; then
+            VERSION="${REQUESTED_VERSION#v}"
+
+            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid version: $REQUESTED_VERSION"
+              exit 1
+            fi
+
+            echo "Setting custom version: $VERSION"
+            go run scripts/setversion.go "$VERSION"
+          else
+            VERSION="$CURRENT_VERSION"
+            echo "Keeping branch version: $VERSION"
+          fi
+
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux dependencies
+        if: matrix.target.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev \
+            libsoup-3.0-dev
+
+      - name: Install Wails CLI
+        shell: bash
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Windows
+        if: matrix.target.platform == 'windows'
+        shell: pwsh
+        run: |
+          wails3 task build
+
+          $binary = "build/bin/TelegramPV.exe"
+          if (!(Test-Path $binary)) {
+            Get-ChildItem "build/bin" -Recurse
+            throw "TelegramPV.exe was not generated"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $binary "dist/TelegramPV.exe"
+          Compress-Archive -Path "dist/TelegramPV.exe" -DestinationPath "dist/TelegramPV-Windows-x64-${{ steps.version.outputs.value }}.zip" -Force
+          Remove-Item "dist/TelegramPV.exe"
+
+      - name: Build Linux
+        if: matrix.target.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          wails3 task build
+
+          if [ ! -f "build/bin/TelegramPV" ]; then
+            echo "TelegramPV binary was not generated"
+            find build/bin -maxdepth 3 -type f -print
+            exit 1
+          fi
+
+          mkdir -p dist
+          tar -czf "dist/TelegramPV-Linux-x86_64-${{ steps.version.outputs.value }}.tar.gz" -C build/bin TelegramPV
+
+      - name: Build macOS
+        if: startsWith(matrix.target.platform, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          wails3 task package
+
+          APP="build/bin/TelegramPV.app"
+          if [ ! -d "$APP" ]; then
+            echo "TelegramPV.app was not generated"
+            find build/bin -maxdepth 3 -print
+            exit 1
+          fi
+
+          if [ "${{ matrix.target.platform }}" = "macos-intel" ]; then
+            LABEL="Intel"
+          else
+            LABEL="Apple-Silicon"
+          fi
+
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/TelegramPV-macOS-$LABEL-${{ steps.version.outputs.value }}.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramPV-${{ matrix.target.platform }}-${{ steps.version.outputs.value }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
